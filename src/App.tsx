@@ -144,6 +144,16 @@ export default function App() {
     []
   );
 
+  const handleUpdateMessage = useCallback(
+    (id: string, patch: Partial<MockupState['messages'][number]>) => {
+      setState((prev) => ({
+        ...prev,
+        messages: prev.messages.map((m) => (m.id === id ? { ...m, ...patch } : m)),
+      }));
+    },
+    []
+  );
+
   const handleExportPng = async () => {
     if (!exportTargetRef.current || isExporting) return;
     setExportError(null);
@@ -480,6 +490,7 @@ export default function App() {
                     selectedMessageId={selectedMessageId}
                     onSelectMessage={setSelectedMessageId}
                     onQuickSend={handleQuickSend}
+                    onUpdateMessage={handleUpdateMessage}
                     onMoveMessage={handleMoveMessage}
                     showKeyboard={showKeyboard}
                     onShowKeyboardChange={setShowKeyboard}

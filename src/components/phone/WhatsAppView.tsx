@@ -21,6 +21,7 @@ interface WhatsAppViewProps {
   selectedMessageId: string | null;
   onSelectMessage: (id: string | null) => void;
   onQuickSend: (text: string) => void;
+  onUpdateMessage?: (id: string, patch: Partial<ChatMessage>) => void;
   onMoveMessage?: (
     draggedId: string,
     targetId: string,
@@ -29,6 +30,35 @@ interface WhatsAppViewProps {
   showKeyboard: boolean;
   onShowKeyboardChange: (show: boolean) => void;
   isExporting?: boolean;
+}
+
+function formatLiveTimeDigits(rawValue: string): string {
+  const digits = rawValue.replace(/\D/g, '').slice(0, 4);
+  if (digits.length <= 2) return digits;
+  return `${digits.slice(0, 2)}:${digits.slice(2)}`;
+}
+
+function finalizeTimeDigits(rawValue: string, fallbackTime: string): string {
+  const digits = rawValue.replace(/\D/g, '').slice(0, 4);
+  if (digits.length === 0) return fallbackTime;
+  if (digits.length === 1) return `0${digits}:00`;
+  if (digits.length === 2) {
+    const hh = Math.min(23, Number(digits));
+    return `${String(hh).padStart(2, '0')}:00`;
+  }
+  if (digits.length === 3) {
+    const firstTwo = Number(digits.slice(0, 2));
+    if (firstTwo > 23) {
+      const hh = Number(digits[0]);
+      const mm = Math.min(59, Number(digits.slice(1, 3)));
+      return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+    }
+    const mm = Math.min(59, Number(`${digits[2]}0`));
+    return `${String(firstTwo).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+  }
+  const hh = Math.min(23, Number(digits.slice(0, 2)));
+  const mm = Math.min(59, Number(digits.slice(2, 4)));
+  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
 }
 
 const VerifiedBadge: React.FC = () => (
@@ -262,6 +292,7 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
   selectedMessageId,
   onSelectMessage,
   onQuickSend,
+  onUpdateMessage,
   onMoveMessage,
   showKeyboard,
   onShowKeyboardChange,
@@ -272,6 +303,12 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
   const [hoverScrollTrack, setHoverScrollTrack] = useState(false);
   const [isDraggingScroll, setIsDraggingScroll] = useState(false);
   const [scrollTopPos, setScrollTopPos] = useState(0);
+  const [inlineEdit, setInlineEdit] = useState<{
+    id: string;
+    field: 'text' | 'time';
+    value: string;
+    originalValue: string;
+  } | null>(null);
   const [scrollIndicator, setScrollIndicator] = useState({
     canScroll: false,
     visible: false,
@@ -287,8 +324,11 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
   const messageListRef = useRef<HTMLDivElement>(null);
   const innerListRef = useRef<HTMLDivElement>(null);
   const scrollTrackRef = useRef<HTMLDivElement>(null);
+  const textInputRef = useRef<HTMLTextAreaElement>(null);
+  const timeInputRef = useRef<HTMLInputElement>(null);
   const scrollHideTimerRef = useRef<number | null>(null);
   const suppressClickRef = useRef<boolean>(false);
+  const skipBlurCommitRef = useRef<boolean>(false);
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const lastScrollTopRef = useRef<number>(0);
   const isExportingRef = useRef<boolean>(isExporting);
@@ -340,12 +380,28 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
 
   useLayoutEffect(() => {
     isExportingRef.current = isExporting;
-    if (!isExporting && messageListRef.current) {
+    if (isExporting) {
+      setInlineEdit(null);
+    } else if (messageListRef.current) {
       if (Math.abs(messageListRef.current.scrollTop - lastScrollTopRef.current) > 0.5) {
         messageListRef.current.scrollTop = lastScrollTopRef.current;
       }
     }
   }, [isExporting]);
+
+  useEffect(() => {
+    if (!inlineEdit) return;
+    if (inlineEdit.field === 'text' && textInputRef.current) {
+      const el = textInputRef.current;
+      el.focus();
+      const len = el.value.length;
+      el.setSelectionRange(len, len);
+    } else if (inlineEdit.field === 'time' && timeInputRef.current) {
+      const el = timeInputRef.current;
+      el.focus();
+      el.select();
+    }
+  }, [inlineEdit?.id, inlineEdit?.field]);
 
   useEffect(() => {
     const el = messageListRef.current;
@@ -453,7 +509,7 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
     msgId: string
   ) => {
     if (e.button !== 0 || isExporting || !onMoveMessage) return;
-    if ((e.target as HTMLElement).closest('button')) return;
+    if ((e.target as HTMLElement).closest('button, input, textarea')) return;
 
     const listEl = messageListRef.current;
     if (!listEl) return;
@@ -592,6 +648,118 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
   const handleComposerSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     submitComposerText();
+  };
+
+  const startEditingText = (msg: ChatMessage) => {
+    if (isExporting || !onUpdateMessage) return;
+    skipBlurCommitRef.current = false;
+    setInlineEdit({
+      id: msg.id,
+      field: 'text',
+      value: msg.text,
+      originalValue: msg.text,
+    });
+  };
+
+  const commitTextEdit = (msg: ChatMessage) => {
+    if (skipBlurCommitRef.current) {
+      skipBlurCommitRef.current = false;
+      return;
+    }
+    if (!inlineEdit || inlineEdit.id !== msg.id || inlineEdit.field !== 'text') return;
+    if (msg.kind !== 'image' && inlineEdit.value.trim() === '') {
+      onUpdateMessage?.(msg.id, { text: inlineEdit.originalValue });
+    }
+    setInlineEdit(null);
+  };
+
+  const startEditingTime = (msg: ChatMessage) => {
+    if (isExporting || !onUpdateMessage) return;
+    skipBlurCommitRef.current = false;
+    setInlineEdit({
+      id: msg.id,
+      field: 'time',
+      value: msg.time || '09:00',
+      originalValue: msg.time || '09:00',
+    });
+  };
+
+  const commitTimeEdit = (msgId: string) => {
+    if (skipBlurCommitRef.current) {
+      skipBlurCommitRef.current = false;
+      return;
+    }
+    if (!inlineEdit || inlineEdit.id !== msgId || inlineEdit.field !== 'time') return;
+    const finalTime = finalizeTimeDigits(inlineEdit.value, inlineEdit.originalValue);
+    onUpdateMessage?.(msgId, { time: finalTime });
+    setInlineEdit(null);
+  };
+
+  const renderTimeSlot = (msg: ChatMessage) => {
+    const isEditingTime =
+      !isExporting && inlineEdit?.id === msg.id && inlineEdit.field === 'time';
+
+    if (isEditingTime && inlineEdit) {
+      return (
+        <span className="relative inline-grid items-center">
+          <span
+            aria-hidden="true"
+            className="col-start-1 row-start-1 invisible text-[10.5px] tabular-nums leading-none whitespace-pre"
+          >
+            00:00
+          </span>
+          <input
+            ref={timeInputRef}
+            type="text"
+            inputMode="numeric"
+            maxLength={5}
+            value={inlineEdit.value}
+            onChange={(e) => {
+              const nextFormatted = formatLiveTimeDigits(e.target.value);
+              setInlineEdit((prev) =>
+                prev && prev.id === msg.id && prev.field === 'time'
+                  ? { ...prev, value: nextFormatted }
+                  : prev
+              );
+            }}
+            onBlur={() => commitTimeEdit(msg.id)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                e.currentTarget.blur();
+              } else if (e.key === 'Escape') {
+                e.preventDefault();
+                skipBlurCommitRef.current = true;
+                setInlineEdit(null);
+              }
+            }}
+            onClick={(e) => e.stopPropagation()}
+            aria-label="Edit jam pesan"
+            className={`col-start-1 row-start-1 w-full min-w-0 p-0 m-0 border-0 bg-transparent text-[10.5px] tabular-nums leading-none text-center focus:outline-none rounded-[2px] ring-1 ring-emerald-500/75 ${
+              isDark ? 'text-[#E9EDEF]' : 'text-[#111B21]'
+            }`}
+          />
+        </span>
+      );
+    }
+
+    return (
+      <span
+        onClick={(e) => {
+          if (isExporting || !onUpdateMessage) return;
+          e.stopPropagation();
+          if (suppressClickRef.current) return;
+          onSelectMessage(msg.id);
+          startEditingTime(msg);
+        }}
+        title={!isExporting && onUpdateMessage ? 'Klik untuk edit jam' : undefined}
+        className={`text-[10.5px] tabular-nums leading-none ${
+          !isExporting && onUpdateMessage ? 'cursor-text' : ''
+        } ${isDark ? 'text-[#8696A0]' : 'text-[#667781]'}`}
+      >
+        {msg.time}
+      </span>
+    );
   };
 
   const wallpaperImageSrc =
@@ -796,6 +964,8 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
 
           if (msg.kind === 'system') {
             const isSelected = !isExporting && selectedMessageId === msg.id;
+            const isEditingSystemText =
+              !isExporting && inlineEdit?.id === msg.id && inlineEdit.field === 'text';
             const isFirstSystem =
               state.messages.findIndex((m) => m.kind === 'system') === idx;
             return (
@@ -820,13 +990,62 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
                     <div className="pointer-events-none absolute -top-1.5 left-2 right-2 h-[2.5px] rounded-full bg-emerald-500 z-30 shadow-sm" />
                   )}
                   <span
+                    onClick={(e) => {
+                      if (isExporting || !onUpdateMessage) return;
+                      e.stopPropagation();
+                      if (suppressClickRef.current) return;
+                      onSelectMessage(msg.id);
+                      startEditingText(msg);
+                    }}
                     className={`px-2.5 py-1 rounded-[8px] text-[11.5px] font-medium shadow-[0_1px_0.5px_rgba(0,0,0,0.08)] transition-all ${
                       isDark
                         ? 'bg-[#182229] text-[#8696A0]'
                         : 'bg-[#FFFFFF]/95 text-[#54656F]'
                     } ${isSelected ? 'ring-2 ring-emerald-500' : ''}`}
                   >
-                    {msg.text}
+                    {isEditingSystemText && inlineEdit ? (
+                      <span className="inline-grid items-center min-w-[36px] max-w-[240px]">
+                        <span
+                          aria-hidden="true"
+                          className="col-start-1 row-start-1 invisible whitespace-pre-wrap break-words text-[11.5px] font-medium text-center"
+                        >
+                          {inlineEdit.value || ' '}
+                        </span>
+                        <textarea
+                          ref={textInputRef}
+                          rows={1}
+                          value={inlineEdit.value}
+                          onChange={(e) => {
+                            const nextText = e.target.value;
+                            setInlineEdit((prev) =>
+                              prev && prev.id === msg.id && prev.field === 'text'
+                                ? { ...prev, value: nextText }
+                                : prev
+                            );
+                            onUpdateMessage?.(msg.id, { text: nextText });
+                          }}
+                          onBlur={() => commitTextEdit(msg)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && !e.shiftKey) {
+                              e.preventDefault();
+                              e.currentTarget.blur();
+                            } else if (e.key === 'Escape') {
+                              e.preventDefault();
+                              skipBlurCommitRef.current = true;
+                              onUpdateMessage?.(msg.id, { text: inlineEdit.originalValue });
+                              setInlineEdit(null);
+                            }
+                          }}
+                          onClick={(e) => e.stopPropagation()}
+                          aria-label="Edit pembatas tanggal"
+                          className="col-start-1 row-start-1 w-full h-full resize-none overflow-hidden p-0 m-0 border-0 bg-transparent text-[11.5px] font-medium text-center text-inherit focus:outline-none"
+                        />
+                      </span>
+                    ) : (
+                      <span className={!isExporting && onUpdateMessage ? 'cursor-text' : ''}>
+                        {msg.text}
+                      </span>
+                    )}
                   </span>
                   {showInsertAfter && (
                     <div className="pointer-events-none absolute -bottom-1.5 left-2 right-2 h-[2.5px] rounded-full bg-emerald-500 z-30 shadow-sm" />
@@ -964,27 +1183,76 @@ export const WhatsAppView: React.FC<WhatsAppViewProps> = ({
                       }
                     />
                     <div className="flex items-center justify-end gap-1 -mt-1.5 translate-y-[2px] pr-12">
-                      <span
-                        className={`text-[10.5px] tabular-nums leading-none ${
-                          isDark ? 'text-[#8696A0]' : 'text-[#667781]'
-                        }`}
-                      >
-                        {msg.time}
-                      </span>
+                      {renderTimeSlot(msg)}
                       {isMe && <WhatsAppTicks receipt={msg.receipt} isDark={isDark} />}
                     </div>
                   </div>
                 ) : (
                   <div className="text-[13.5px] leading-[1.36] whitespace-pre-wrap break-words">
-                    {msg.kind !== 'location' && <span>{msg.text}</span>}
+                    {msg.kind !== 'location' && (
+                      !isExporting &&
+                      inlineEdit?.id === msg.id &&
+                      inlineEdit.field === 'text' ? (
+                        <span className="inline-grid align-top max-w-full min-w-[28px]">
+                          <span
+                            aria-hidden="true"
+                            className="col-start-1 row-start-1 invisible whitespace-pre-wrap break-words text-[13.5px] leading-[1.36]"
+                          >
+                            {(inlineEdit.value || ' ') +
+                              (inlineEdit.value.endsWith('\n') ? '\u200b' : '')}
+                          </span>
+                          <textarea
+                            ref={textInputRef}
+                            rows={1}
+                            value={inlineEdit.value}
+                            onChange={(e) => {
+                              const nextText = e.target.value;
+                              setInlineEdit((prev) =>
+                                prev && prev.id === msg.id && prev.field === 'text'
+                                  ? { ...prev, value: nextText }
+                                  : prev
+                              );
+                              onUpdateMessage?.(msg.id, { text: nextText });
+                            }}
+                            onBlur={() => commitTextEdit(msg)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && !e.shiftKey) {
+                                e.preventDefault();
+                                e.currentTarget.blur();
+                              } else if (e.key === 'Escape') {
+                                e.preventDefault();
+                                skipBlurCommitRef.current = true;
+                                onUpdateMessage?.(msg.id, { text: inlineEdit.originalValue });
+                                setInlineEdit(null);
+                              }
+                            }}
+                            onClick={(e) => e.stopPropagation()}
+                            aria-label="Edit teks pesan"
+                            className="col-start-1 row-start-1 w-full h-full resize-none overflow-hidden p-0 m-0 border-0 bg-black/[0.04] dark:bg-white/[0.06] rounded-[4px] text-[13.5px] leading-[1.36] text-inherit focus:outline-none ring-1 ring-emerald-500/70"
+                          />
+                        </span>
+                      ) : (
+                        <span
+                          onClick={(e) => {
+                            if (isExporting || !onUpdateMessage) return;
+                            e.stopPropagation();
+                            if (suppressClickRef.current) return;
+                            onSelectMessage(msg.id);
+                            startEditingText(msg);
+                          }}
+                          title={
+                            !isExporting && onUpdateMessage
+                              ? 'Klik untuk edit teks pesan'
+                              : undefined
+                          }
+                          className={!isExporting && onUpdateMessage ? 'cursor-text' : ''}
+                        >
+                          {msg.text}
+                        </span>
+                      )
+                    )}
                     <span className="relative top-[2.5px] inline-flex items-center gap-1 float-right ml-2 mt-[5px] select-none">
-                      <span
-                        className={`text-[10.5px] tabular-nums leading-none ${
-                          isDark ? 'text-[#8696A0]' : 'text-[#667781]'
-                        }`}
-                      >
-                        {msg.time}
-                      </span>
+                      {renderTimeSlot(msg)}
                       {isMe && <WhatsAppTicks receipt={msg.receipt} isDark={isDark} />}
                     </span>
                   </div>
